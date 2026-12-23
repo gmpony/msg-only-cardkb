@@ -132,9 +132,10 @@ uint8_t CardKbUart::Detector::poll(uint32_t now) {
 }
 
 CardKbUart::CardKbUart()
-    : _q_head(0), _q_tail(0), _begun(false), _i2c_mode(false), _last_i2c_poll(0),
+    : _q_head(0), _q_tail(0), _begun(false), _i2c_mode(false), _last_i2c_poll(0), _any_key(false),
       _sym_held(false), _sym_mode(false), _fn(false),
-      _caps_one_time(false), _caps_lock(false), _caps_hold(false) {
+      _caps_one_time(false), _caps_lock(false), _caps_hold(false),
+      _fn_down_ms(0), _fn_long_sent(false), _fn_combo(false) {
   for (uint8_t i = 0; i < 2; i++) {
     _parsers[i].len = 0;
   }
@@ -149,8 +150,12 @@ void CardKbUart::begin() {
   _caps_det = Detector();
   _sym_held = _sym_mode = _fn = false;
   _caps_one_time = _caps_lock = _caps_hold = false;
+  _fn_down_ms = 0;
+  _fn_long_sent = false;
+  _fn_combo = false;
   _i2c_mode = false;
   _last_i2c_poll = 0;
+  _any_key = false;
 
   // Pins GPIO1/GPIO2 are the board's I2C connector. An original CardKB (I2C,
   // address 0x5F) may be attached there; detect it first. If it is not present,
@@ -221,6 +226,7 @@ void CardKbUart::handleFrame(uint8_t key, uint8_t state, uint32_t now) {
   if (pressed) {
     if (_down[key]) return; // ignore firmware auto-repeat frames
     _down[key] = true;
+    _any_key = true;
 
     if (key == KEY_AA) {
       capsEdge(true, now);
@@ -228,7 +234,11 @@ void CardKbUart::handleFrame(uint8_t key, uint8_t state, uint32_t now) {
       symEdge(true, now);
     } else if (key == KEY_FN) {
       _fn = true;
+      _fn_down_ms = now;
+      _fn_long_sent = false;
+      _fn_combo = false;
     } else {
+      if (_fn) _fn_combo = true;
       uint8_t ch;
       if (_fn) {
         ch = KEY_MAP[key][3];
@@ -252,6 +262,8 @@ void CardKbUart::handleFrame(uint8_t key, uint8_t state, uint32_t now) {
       symEdge(false, now);
     } else if (key == KEY_FN) {
       _fn = false;
+      _fn_long_sent = false;
+      _fn_combo = false;
     }
   }
 }
@@ -301,7 +313,10 @@ int CardKbUart::poll() {
       Wire.requestFrom((uint8_t)0x5F, (uint8_t)1);
       while (Wire.available() > 0) {
         uint8_t ch = (uint8_t)Wire.read();
-        if (ch != 0 && ch != 0xFF) push(ch);
+        if (ch != 0 && ch != 0xFF) {
+          _any_key = true;
+          push(ch);
+        }
       }
     }
   } else {
@@ -311,6 +326,11 @@ int CardKbUart::poll() {
     while (Serial2.available() > 0) {
       feed((uint8_t)Serial2.read(), _parsers[1]);
     }
+    if (_fn && !_fn_long_sent && !_fn_combo &&
+        (uint32_t)(now - _fn_down_ms) >= CARDKB_FN_LONG_PRESS_MS) {
+      _fn_long_sent = true;
+      push(CARDKB_KEY_FN_LONG);
+    }
     modPoll(now);
   }
 
@@ -318,6 +338,12 @@ int CardKbUart::poll() {
   uint8_t ch = _queue[_q_tail];
   _q_tail = (_q_tail + 1) % sizeof(_queue);
   return ch;
+}
+
+bool CardKbUart::takeAnyKey() {
+  bool v = _any_key;
+  _any_key = false;
+  return v;
 }
 
 #endif // CARDKB_UART

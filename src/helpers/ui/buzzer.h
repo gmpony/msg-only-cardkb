@@ -21,6 +21,8 @@ class genericBuzzer
     public:
         void begin();  // set up buzzer port
         void play(const char *melody); // Generic play function
+        void play(const char *melody, byte loop_count, unsigned long loop_gap); // Repeating melody
+        void stop();  // stop current sound
         void loop();  // loop driven-nonblocking
         void startup();  // play startup sound
         void shutdown();  // play shutdown sound

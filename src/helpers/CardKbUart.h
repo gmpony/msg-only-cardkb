@@ -13,6 +13,11 @@
 #ifndef CARDKB_UART_BAUD
   #define CARDKB_UART_BAUD 115200
 #endif
+#ifndef CARDKB_FN_LONG_PRESS_MS
+  #define CARDKB_FN_LONG_PRESS_MS 1200
+#endif
+// Special character returned when Fn is held alone for a long time.
+#define CARDKB_KEY_FN_LONG 0x01
 
 // Receiver for M5Stack CardKB2 in UART mode (115200 8N1, 5-byte key frames).
 // Listens on both candidate GPIOs, so the TX/RX orientation of the cable does
@@ -25,6 +30,8 @@ public:
   // Returns next character: printable ASCII, '\b', '\n' (Enter) or 0x1B (Esc).
   // Returns 0 when no key is available.
   int poll();
+  // True if any key was pressed since the previous call (including modifiers/arrows).
+  bool takeAnyKey();
 
 private:
   enum Event : uint8_t {
@@ -60,6 +67,7 @@ private:
   bool _begun;
   bool _i2c_mode;
   uint32_t _last_i2c_poll;
+  bool _any_key;
 
   Detector _sym_det;
   Detector _caps_det;
@@ -69,6 +77,9 @@ private:
   bool _caps_one_time;
   bool _caps_lock;
   bool _caps_hold;
+  uint32_t _fn_down_ms;
+  bool _fn_long_sent;
+  bool _fn_combo;
 
   void feed(uint8_t b, Parser& p);
   void handleFrame(uint8_t key, uint8_t state, uint32_t now);

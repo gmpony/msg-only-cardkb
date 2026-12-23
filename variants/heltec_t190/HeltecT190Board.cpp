@@ -7,6 +7,9 @@ void HeltecT190Board::begin() {
     digitalWrite(PIN_ADC_CTRL, LOW); // Initially inactive
 
     periph_power.begin();
+    // Keep VEXT (GPIO5) enabled: external E22 power/boost and sensor
+    // peripherals rely on it (Meshtastic also drives VEXT_ENABLE HIGH).
+    periph_power.claim();
 
     esp_reset_reason_t reason = esp_reset_reason();
     if (reason == ESP_RST_DEEPSLEEP) {

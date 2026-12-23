@@ -57,6 +57,11 @@ class UITask : public AbstractUITask {
   uint32_t _ble_pin;
 #ifdef PIN_BUZZER
   genericBuzzer buzzer;
+  bool _alarm_active = false;
+  unsigned long _alarm_until = 0;
+  void startAlarm();
+  void cancelAlarm();
+  void serviceAlarm();
 #endif
 #ifdef PIN_VIBRATION
   GenericVibration vibration;

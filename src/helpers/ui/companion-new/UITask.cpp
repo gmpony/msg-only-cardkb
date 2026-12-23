@@ -78,6 +78,74 @@ static void fitMessageBody(DisplayDriver& display, char *dest, size_t dest_size,
   dest[0] = 0;
   if (src == nullptr) return;
 
+#if defined(ST7789) && defined(HELTEC_VISION_MASTER_T190)
+  // T190: the ST7789 driver renders proportional OLED fonts at native
+  // pixel size (16/24 px), not fixed 6x8 cells. Measure the real text width.
+  int max_width = (int)display.width() - 2;
+  if (max_width < 1) max_width = 1;
+  int line_px = (MSG_BODY_TEXT_SIZE >= 2) ? 24 : 16;
+  int top_px = (int)(MSG_CONTENT_Y * 2.65625f) + 1;
+  int max_lines = (170 - top_px) / line_px;
+  if (max_lines < 1) max_lines = 1;
+
+  size_t j = 0;
+  int line = 0;
+  bool truncated = false;
+  size_t i = 0;
+  size_t line_start = 0;
+
+  while (src[i] != 0) {
+    unsigned char c = (unsigned char)src[i];
+    if (c == '\r') {
+      i++;
+      continue;
+    }
+    if (c == '\n') {
+      if (line + 1 >= max_lines || j + 1 >= dest_size) {
+        truncated = true;
+        break;
+      }
+      dest[j++] = '\n';
+      line++;
+      line_start = j;
+      i++;
+      continue;
+    }
+
+    size_t n = utf8CharLen(src + i);
+    if (j + n >= dest_size) {
+      truncated = true;
+      break;
+    }
+    if (j > line_start) {
+      // Tentatively append and check if the line still fits.
+      memcpy(dest + j, src + i, n);
+      dest[j + n] = 0;
+      if (display.getTextWidth(dest + line_start) > max_width) {
+        if (line + 1 >= max_lines) {
+          truncated = true;
+          break;
+        }
+        dest[j] = '\n';
+        j++;
+        line++;
+        line_start = j;
+      }
+    }
+    memcpy(dest + j, src + i, n);
+    j += n;
+    i += n;
+  }
+
+  if (truncated) {
+    while (j > 0 && (dest[j - 1] == '\n' || dest[j - 1] == '\r')) j--;
+    const char *ellipsis = "...";
+    for (size_t k = 0; ellipsis[k] != 0 && j + 1 < dest_size; k++) {
+      dest[j++] = ellipsis[k];
+    }
+  }
+  dest[j] = 0;
+#else
   int cols = (display.width() - 1) / (MSG_CHAR_W * MSG_BODY_TEXT_SIZE);
   if (cols < 1) cols = 1;
   int max_lines = (display.height() - MSG_CONTENT_Y) / (MSG_LINE_H * MSG_BODY_TEXT_SIZE);
@@ -135,6 +203,7 @@ static void fitMessageBody(DisplayDriver& display, char *dest, size_t dest_size,
     }
   }
   dest[j] = 0;
+#endif
 }
 
 // On-flash ring log for received channel messages.
@@ -158,6 +227,29 @@ static const size_t MSG_PERSIST_FILE_SIZE = sizeof(PersistedMsg) * UI_MSG_HISTOR
 static uint32_t calcPersistCrc(const PersistedMsg& rec) {
   const uint8_t* data = (const uint8_t*)&rec;
   const size_t len = sizeof(PersistedMsg) - sizeof(rec.crc);
+  uint32_t h = 2166136261UL;  // FNV-1a
+  for (size_t i = 0; i < len; i++) {
+    h ^= data[i];
+    h *= 16777619UL;
+  }
+  return h;
+}
+
+// Last selected channel, restored after power cycle.
+#define MSG_SEL_PATH  "/msgsel.dat"
+#define MSG_SEL_MAGIC 0x4D534753UL  // "MSGS"
+
+#pragma pack(push, 1)
+struct PersistedSelection {
+  uint32_t magic;
+  uint8_t channel_secret[PUB_KEY_SIZE];
+  uint32_t crc;
+};
+#pragma pack(pop)
+
+static uint32_t calcSelectionCrc(const PersistedSelection& rec) {
+  const uint8_t* data = (const uint8_t*)&rec;
+  const size_t len = sizeof(PersistedSelection) - sizeof(rec.crc);
   uint32_t h = 2166136261UL;  // FNV-1a
   for (size_t i = 0; i < len; i++) {
     h ^= data[i];
@@ -334,6 +426,50 @@ class MessageScreen : public UIScreen {
     }
   }
 
+  void rebuildPersistence() {
+    persist_ready = false;
+    File f = SPIFFS.open(MSG_PERSIST_PATH, "w", true);
+    if (!f) return;
+    bool ok = true;
+    int oldest = head;
+    if (count > 0) {
+      oldest = head - (count - 1);
+      while (oldest < 0) oldest += UI_MSG_HISTORY_SIZE;
+    }
+    for (int i = 0; i < count; i++) {
+      int idx = (oldest + i) % UI_MSG_HISTORY_SIZE;
+      PersistedMsg rec;
+      memset(&rec, 0, sizeof(rec));
+      rec.magic = MSG_PERSIST_MAGIC;
+      rec.seq = (uint32_t)i;
+      rec.timestamp = msgs[idx].timestamp;
+      memcpy(rec.channel_secret, msgs[idx].channel_secret, PUB_KEY_SIZE);
+      StrHelper::strncpy(rec.msg, msgs[idx].msg, sizeof(rec.msg));
+      rec.text_len = (uint16_t)strlen(rec.msg);
+      rec.crc = calcPersistCrc(rec);
+      if (f.write((const uint8_t*)&rec, sizeof(rec)) != sizeof(rec)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      uint8_t zeros[64];
+      memset(zeros, 0, sizeof(zeros));
+      size_t remaining = MSG_PERSIST_FILE_SIZE - (size_t)count * sizeof(PersistedMsg);
+      while (remaining > 0) {
+        size_t chunk = remaining < sizeof(zeros) ? remaining : sizeof(zeros);
+        if (f.write(zeros, chunk) != chunk) {
+          ok = false;
+          break;
+        }
+        remaining -= chunk;
+      }
+    }
+    f.close();
+    next_persist_seq = (uint32_t)count;
+    persist_ready = ok;
+  }
+
   int configuredChannelCount() const {
     int n = 0;
 #ifdef MAX_GROUP_CHANNELS
@@ -385,6 +521,39 @@ class MessageScreen : public UIScreen {
     return _mesh->getChannel(selected_channel, ch) && ch.name[0] != 0;
   }
 
+  bool loadSelectedChannel() {
+    if (!SPIFFS.exists(MSG_SEL_PATH)) return false;
+    File f = SPIFFS.open(MSG_SEL_PATH, "r");
+    if (!f) return false;
+    PersistedSelection rec;
+    bool ok = (f.read((uint8_t*)&rec, sizeof(rec)) == sizeof(rec));
+    f.close();
+    if (!ok || rec.magic != MSG_SEL_MAGIC || calcSelectionCrc(rec) != rec.crc) return false;
+    int pos = findConfiguredChannelPos(rec.channel_secret);
+    if (pos < 0) return false;
+    int slot = configuredChannelSlot(pos);
+    if (slot < 0) return false;
+    selected_channel = slot;
+    select_pos = pos;
+    selecting = false;
+    view_offset = 0;
+    return true;
+  }
+
+  void saveSelectedChannel() {
+    ChannelDetails ch;
+    if (!getSelectedChannel(ch)) return;
+    PersistedSelection rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.magic = MSG_SEL_MAGIC;
+    memcpy(rec.channel_secret, ch.channel.secret, PUB_KEY_SIZE);
+    rec.crc = calcSelectionCrc(rec);
+    File f = SPIFFS.open(MSG_SEL_PATH, "w");
+    if (!f) return;
+    f.write((const uint8_t*)&rec, sizeof(rec));
+    f.close();
+  }
+
   int matchingCount(const uint8_t* secret) const {
     int n = 0;
     for (int k = 0; k < count; k++) {
@@ -425,10 +594,49 @@ class MessageScreen : public UIScreen {
 
     char tmp[MAX_TEXT_LEN + 2];
     snprintf(tmp, sizeof(tmp), "%s_", compose_buf);
-    display.setTextSize(1);
+    display.setTextSize(MSG_BODY_TEXT_SIZE);
     display.setColor(UIColor::primary_txt);
     display.setCursor(0, MSG_CONTENT_Y);
+#if defined(ST7789) && defined(HELTEC_VISION_MASTER_T190)
+    {
+      char wrapped[MAX_TEXT_LEN * 2 + 4];
+      size_t w = 0;
+      size_t line_start = 0;
+      int max_width = (int)display.width() - 2;
+      if (max_width < 1) max_width = 1;
+      for (size_t k = 0; tmp[k] != 0 && w + 2 < sizeof(wrapped); k++) {
+        char c = tmp[k];
+        if (w > line_start) {
+          wrapped[w] = c;
+          wrapped[w + 1] = 0;
+          if (display.getTextWidth(wrapped + line_start) > max_width) {
+            wrapped[w] = '\n';
+            w++;
+            line_start = w;
+          }
+        }
+        wrapped[w++] = c;
+      }
+      wrapped[w] = 0;
+
+      int line_px = (MSG_BODY_TEXT_SIZE >= 2) ? 24 : 16;
+      int top_px = (int)(MSG_CONTENT_Y * 2.65625f) + 1;
+      int max_lines = (170 - top_px) / line_px;
+      if (max_lines < 1) max_lines = 1;
+      int total_lines = 1;
+      for (size_t k = 0; k < w; k++) {
+        if (wrapped[k] == '\n') total_lines++;
+      }
+      size_t start = 0;
+      for (int skip = total_lines - max_lines; skip > 0; skip--) {
+        while (start < w && wrapped[start] != '\n') start++;
+        if (start < w) start++;
+      }
+      display.print(wrapped + start);
+    }
+#else
     display.printWordWrap(tmp, display.width());
+#endif
     return 1000;
   }
 #endif
@@ -567,6 +775,54 @@ public:
     compose_buf[0] = 0;
 #endif
     loadFromStorage();
+    loadSelectedChannel();
+  }
+
+  bool isSelectedSecret(const uint8_t* secret) const {
+    ChannelDetails ch;
+    if (secret == nullptr || !getSelectedChannel(ch)) return false;
+    return memcmp(ch.channel.secret, secret, PUB_KEY_SIZE) == 0;
+  }
+
+  bool deleteViewedMessage() {
+    ChannelDetails ch;
+    if (selecting || !getSelectedChannel(ch)) return false;
+    const uint8_t* secret = ch.channel.secret;
+    int total = matchingCount(secret);
+    if (total <= 0 || view_offset < 0 || view_offset >= total || count <= 0) return false;
+
+    int target_k = -1;  // index from newest among all stored messages
+    int seen = 0;
+    for (int k = 0; k < count; k++) {
+      int idx = head - k;
+      while (idx < 0) idx += UI_MSG_HISTORY_SIZE;
+      if (memcmp(msgs[idx].channel_secret, secret, PUB_KEY_SIZE) == 0) {
+        if (seen == view_offset) {
+          target_k = k;
+          break;
+        }
+        seen++;
+      }
+    }
+    if (target_k < 0) return false;
+
+    int oldest = head - (count - 1);
+    while (oldest < 0) oldest += UI_MSG_HISTORY_SIZE;
+    int j_t = count - 1 - target_k;  // chronological index of the message
+    for (int j = j_t; j < count - 1; j++) {
+      int dst = (oldest + j) % UI_MSG_HISTORY_SIZE;
+      int src = (oldest + j + 1) % UI_MSG_HISTORY_SIZE;
+      msgs[dst] = msgs[src];
+    }
+    head = (head - 1 + UI_MSG_HISTORY_SIZE) % UI_MSG_HISTORY_SIZE;
+    count--;
+
+    int remaining = matchingCount(secret);
+    if (remaining <= 0) view_offset = 0;
+    else if (view_offset >= remaining) view_offset = remaining - 1;
+    rebuildPersistence();
+    if (_task != nullptr) _task->showAlert("Deleted", 800);
+    return true;
   }
 
 #ifdef CARDKB_UART
@@ -665,6 +921,7 @@ public:
             selected_channel = slot;
             selecting = false;
             view_offset = 0;
+            saveSelectedChannel();
             return true;
           }
         }
@@ -792,6 +1049,35 @@ void UITask::showAlert(const char* text, int duration_millis) {
   _alert_expiry = millis() + duration_millis;
 }
 
+#ifdef PIN_BUZZER
+static const char* BUZZER_ALARM_SONG = "Alarm:d=4,o=6,b=200:8c6,8p,8c6,8p,4p";
+
+void UITask::startAlarm() {
+  bool was_active = _alarm_active;
+  _alarm_active = true;
+  _alarm_until = millis() + 60000UL;
+  if (!was_active && !buzzer.isQuiet()) {
+    buzzer.play(BUZZER_ALARM_SONG, 255, 150);
+  }
+}
+
+void UITask::cancelAlarm() {
+  _alarm_active = false;
+  buzzer.stop();
+}
+
+void UITask::serviceAlarm() {
+  if (!_alarm_active) return;
+  if ((long)(millis() - _alarm_until) >= 0) {
+    cancelAlarm();
+    return;
+  }
+  if (!buzzer.isQuiet() && !buzzer.isPlaying()) {
+    buzzer.play(BUZZER_ALARM_SONG, 255, 150);
+  }
+}
+#endif
+
 void UITask::notify(UIEventType t) {
 #if defined(PIN_BUZZER)
   switch (t) {
@@ -800,7 +1086,7 @@ void UITask::notify(UIEventType t) {
       buzzer.play("MsgRcv3:d=4,o=6,b=200:32e,32g,32b,16c7");
       break;
     case UIEventType::channelMessage:
-      buzzer.play("kerplop:d=16,o=6,b=120:32g#,32c#");
+      startAlarm();
       break;
     case UIEventType::ack:
       buzzer.play("ack:d=32,o=8,b=120:c");
@@ -839,7 +1125,9 @@ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_det
   if (channel_idx < 0) return;
 
   (void)pkt;
-  ((MessageScreen *) msg_preview)->addChannelMessage(text, channel_details.channel.secret);
+  MessageScreen* ms = (MessageScreen*) msg_preview;
+  bool is_selected = ms->isSelectedSecret(channel_details.channel.secret);
+  ms->addChannelMessage(text, channel_details.channel.secret);
 
   if (_display != NULL) {
     if (!_display->isOn()) {
@@ -852,7 +1140,7 @@ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_det
     }
   }
 
-  if (!hasConnection()) {
+  if (is_selected) {
     notify(UIEventType::channelMessage);
   }
 }
@@ -949,8 +1237,12 @@ void UITask::loop() {
       } else if (kb_ch == 180 || kb_ch == 181) {
         // Left/Up: previous channel in selector; older message in viewer
         ms->handleInput(KEY_PREV);
-      } else if (kb_ch == 182 || kb_ch == 183) {
-        // Down/Right: next channel in selector; newer message in viewer
+      } else if (kb_ch == 182) {
+        // Down: next channel in selector; delete viewed message in viewer
+        if (ms->isSelecting()) ms->handleInput(KEY_NEXT);
+        else ms->deleteViewedMessage();
+      } else if (kb_ch == 183) {
+        // Right: next channel in selector; newer message in viewer
         ms->handleInput(KEY_NEXT);
       } else if (kb_ch == '\n' || kb_ch == '\r') {
         if (ms->isSelecting()) {
@@ -963,6 +1255,9 @@ void UITask::loop() {
         else showAlert("Select channel", 1200);
       }
     }
+#ifdef PIN_BUZZER
+    if (_cardkb.takeAnyKey()) cancelAlarm();
+#endif
   }
 #endif
 #if UI_HAS_JOYSTICK
@@ -1101,6 +1396,9 @@ void UITask::loop() {
 #endif
 
   if (c != 0 && curr) {
+#ifdef PIN_BUZZER
+    cancelAlarm();
+#endif
     curr->handleInput(c);
     _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;
     _next_refresh = 100;
@@ -1110,6 +1408,7 @@ void UITask::loop() {
 
 #ifdef PIN_BUZZER
   if (buzzer.isQuiet() != (bool)_node_prefs->buzzer_quiet) buzzer.quiet(_node_prefs->buzzer_quiet);
+  serviceAlarm();
   if (buzzer.isPlaying()) buzzer.loop();
 #endif
 

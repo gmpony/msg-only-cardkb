@@ -28,8 +28,23 @@ void genericBuzzer::play(const char *melody) {
 //    Serial.println(isQuiet());
 }
 
+void genericBuzzer::play(const char *melody, byte loop_count, unsigned long loop_gap) {
+    if (isPlaying())   // interrupt existing
+    {
+        rtttl::stop();
+    }
+
+    if (_is_quiet) return;
+
+    rtttl::begin(PIN_BUZZER, melody, loop_count, loop_gap);
+}
+
 bool genericBuzzer::isPlaying() {
     return rtttl::isPlaying();
+}
+
+void genericBuzzer::stop() {
+    rtttl::stop();
 }
 
 void genericBuzzer::loop() {
